@@ -36,14 +36,18 @@ func TestSeedanceTierPriceMapLatestPricing(t *testing.T) {
 	require.NotContains(t, mini, "high")
 	require.NotContains(t, mini, "ultra")
 
-	newModel, ok := GetSeedanceTierPrice("doubao-seedance-2-5-260628")
+	seedance25, ok := GetSeedanceTierPrice("doubao-seedance-2-5-260628")
 	require.True(t, ok)
-	require.Equal(t, 70.0, newModel["low"])
-	require.Equal(t, 42.0, newModel["low_video"])
-	require.Equal(t, 77.0, newModel["high"])
-	require.Equal(t, 46.0, newModel["high_video"])
-	require.NotContains(t, newModel, "ultra")
-	require.NotContains(t, newModel, "ultra_video")
+	assert.Equal(t, 70.0, seedance25["low"])
+	assert.Equal(t, 42.0, seedance25["low_video"])
+	assert.Equal(t, 77.0, seedance25["high"])
+	assert.Equal(t, 46.0, seedance25["high_video"])
+	assert.Equal(t, 31.0, seedance25["ultra"])
+	assert.Equal(t, 19.0, seedance25["ultra_video"])
+
+	flash, ok := GetSeedanceTierPrice("doubao-seedance-2-5-flash-261115")
+	require.True(t, ok)
+	assert.Equal(t, map[string]float64{"low": 46.0, "low_video": 28.0}, flash)
 }
 
 func TestSeedanceVideoInputRatios(t *testing.T) {

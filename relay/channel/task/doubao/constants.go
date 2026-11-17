@@ -88,10 +88,16 @@ var seedanceTierPriceMap = map[string]map[string]float64{
 		"low_video": 14.0, // 480p/720p 有视频
 	},
 	"doubao-seedance-2-5-260628": {
-		"low":        70.0, // 480p/720p 无视频
-		"low_video":  42.0, // 480p/720p 有视频
-		"high":       77.0, // 1080p 无视频
-		"high_video": 46.0, // 1080p 有视频
+		"low":         70.0, // 480p/720p 无视频
+		"low_video":   42.0, // 480p/720p 有视频
+		"high":        77.0, // 1080p 无视频
+		"high_video":  46.0, // 1080p 有视频
+		"ultra":       31.0, // 4K 无视频
+		"ultra_video": 19.0, // 4K 有视频
+	},
+	"doubao-seedance-2-5-flash-261115": {
+		"low":       46.0, // 480p/720p 无视频
+		"low_video": 28.0, // 480p/720p 有视频
 	},
 }
 
