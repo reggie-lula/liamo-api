@@ -2,7 +2,7 @@
 
 ## 概述
 
-`/s1/video/generations` 是火山方舟 Seedance 2.0 官方 API 格式的接口，支持 content 数组多模态输入（图片参考、视频参考、音频生成等）。
+`/s1/video/generations` 使用火山方舟 Seedance 的请求格式。Seedance 2.5、2.6 及其 Flash 版本均可通过此接口生成、编辑和延长视频。`POST /doubao/api/v3/contents/generations/tasks` 使用同一套参数。
 
 **完整路径：** `POST /s1/video/generations`
 **轮询路径：** `GET /s1/video/generations/:task_id`
@@ -54,10 +54,12 @@ Content-Type: application/json
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `model` | string | **是** | 模型名称 |
-| `content` | ContentItem[] | **是** | 多模态内容数组，非空，必须包含至少一个 `text` 类型项 |
-| `resolution` | string | 否 | 分辨率：`480p`、`720p`、`1080p` |
-| `ratio` | string | 否 | 画面比例，如 `16:9` |
-| `duration` | int | 否 | 视频时长（秒） |
+| `content` | ContentItem[] | **是** | 非空多模态内容数组。编辑时请在文本中明确描述要修改的内容 |
+| `omni_reference_task_type` | string | 否 | 2.5 和 2.6 系列支持 `auto`（默认）、`reference`（参考生成）、`edit`（编辑）、`extend`（延长） |
+| `resolution` | string | 否 | 2.5 和 2.6 系列默认 `720p`。各版本支持的分辨率见下表 |
+| `ratio` | string | 否 | 画面比例，如 `16:9`。编辑和延长仅支持 `adaptive` |
+| `duration` | int | 否 | 2.5 和 2.6 系列支持 4–30 整秒或 `-1`（自动）。编辑仅支持 `-1` |
+| `output_format` | string | 否 | 2.5 和 2.6 系列支持 `mp4`（默认）和 `mov` |
 | `seed` | int | 否 | 随机种子，用于结果可复现 |
 | `generate_audio` | bool | 否 | 是否生成音频 |
 | `return_last_frame` | bool | 否 | 是否返回最后一帧 |
@@ -78,16 +80,37 @@ Content-Type: application/json
 | `type` | string | **是** | 类型：`text`、`image_url`、`video_url`、`audio_url`、`draft_task` |
 | `text` | string | 条件 | `type=text` 时必填，提示词内容 |
 | `image_url` | `{url: string}` | 条件 | `type=image_url` 时使用，图片 URL |
-| `video_url` | `{url: string}` | 条件 | `type=video_url` 时使用，参考视频 URL |
+| `video_url` | `{url: string}` | 条件 | `type=video_url` 时使用，填写公网视频地址或 `asset://<ASSET_ID>` |
 | `audio_url` | `{url: string}` | 条件 | `type=audio_url` 时使用，音频 URL |
 | `draft_task` | `{id: string}` | 条件 | `type=draft_task` 时使用，草稿任务 ID |
 | `role` | string | 否 | 角色提示：`first_frame`、`last_frame`、`reference_video` 等 |
 
-**校验规则：**
-- `content` 数组不能为空
-- `content` 中必须至少包含一个 `type=text` 的项
-- 每项的 `type` 必须是上述五种之一
-- `text` 类型的 `text` 字段不能为空
+### 视频编辑
+
+在 `content` 中提供至少一个带 `role: "reference_video"` 的视频。用 `@video1`、`@video2` 指明要修改的素材，并在提示词中写清替换、删除或增加的内容。以下请求中的视频地址需换成实际素材地址。
+
+```json
+{
+  "model": "doubao-seedance-2-6-261215",
+  "omni_reference_task_type": "edit",
+  "content": [
+    {"type": "text", "text": "把 @video1 中的白色雨伞替换成红色，保持镜头运动和其他物体不变。"},
+    {
+      "type": "video_url",
+      "role": "reference_video",
+      "video_url": {"url": "https://example.com/street.mp4"}
+    }
+  ],
+  "resolution": "720p",
+  "ratio": "adaptive",
+  "duration": -1
+}
+```
+
+- 显式指定 `edit` 时，省略 `ratio` 或 `duration` 会自动补为 `adaptive` 和 `-1`。传入固定比例或固定时长会在提交前返回 HTTP 400。指定 `extend` 时也需自适应比例，可以指定输出秒数。
+- 待编辑视频需为 4–30 秒。全部输入视频合计不超过 30 秒，标准版最多 10 段，Flash 最多 5 段。网关检查参数和数量，方舟检查实际素材时长及提示词意图。详见[方舟视频生成 API](https://docs.volcengine.com/docs/ark/create-video-generation-task-api?lang=zh)。
+- 使用 `/v1/videos` 或 `/v1/responses` 时，将提示词放在 `prompt` 或 `input`，把参考视频数组放在 `metadata.content`，并设置 `metadata.omni_reference_task_type` 为 `edit`。
+- 旧版 `/v1/video/generations` 使用 `prompt` 和上述 `metadata`。编辑时请省略 `seconds`、`duration` 和 `metadata.duration`，让插件自动填入 `-1`。旧版入口的通用校验会拒绝显式负数。
 
 ### 支持模型
 
@@ -100,18 +123,33 @@ Content-Type: application/json
 | `doubao-seedance-2-0-260128` | Seedance 2.0 Pro |
 | `doubao-seedance-2-0-fast-260128` | Seedance 2.0 Fast |
 | `doubao-seedance-2-0-mini-260615` | Seedance 2.0 Mini |
+| `doubao-seedance-2-5-260628` | Seedance 2.5，支持 480p、720p、1080p、4k |
+| `doubao-seedance-2-5-flash-261115` | Seedance 2.5 Flash，支持 480p、720p |
+| `doubao-seedance-2-6-261215` | Seedance 2.6，支持 720p、1080p、4k |
+| `doubao-seedance-2-6-flash-261215` | Seedance 2.6 Flash，支持 480p、720p、1080p |
+
+### 2.6 系列计费
+
+下表采用[方舟刊例价](https://docs.volcengine.com/docs/ark/model-pricing?lang=zh)，单位为元 / 百万 tokens。Flash 不自动应用上游限时优惠。
+
+| 模型 | 输出分辨率 | 含视频输入 | 不含视频输入 |
+|------|------------|-----------:|-------------:|
+| 2.6 | 720p | 42 | 70 |
+| 2.6 | 1080p | 46 | 77 |
+| 2.6 | 4k | 19 | 31 |
+| 2.6 Flash | 480p | 19 | 31 |
+| 2.6 Flash | 720p | 17 | 28 |
+| 2.6 Flash | 1080p | 15 | 25 |
+
+2.5 和 2.6 系列按输出秒数预估用量，自动时长按 30 秒预估。预扣时不读取远程素材时长。视频编辑使用含视频输入单价，成功后按上游 `usage.completion_tokens` 多退少补，缺失时回退到 `usage.total_tokens`。
 
 ### 响应
 
+使用内置插件时，用返回的 `id` 查询任务。其他字段取决于上游响应。
+
 ```json
 {
-  "id": "task_7f3a9b2c1d4e5f6a",
-  "task_id": "task_7f3a9b2c1d4e5f6a",
-  "object": "video",
-  "model": "doubao-seedance-2-0-260128",
-  "status": "queued",
-  "progress": 0,
-  "created_at": 1745600000
+  "id": "task_7f3a9b2c1d4e5f6a"
 }
 ```
 
@@ -384,8 +422,8 @@ curl -X DELETE http://localhost:3000/s1/video/generations/task_queued_id \
 
 ## 注意事项
 
-1. **URL 必须公网可访问** — `image_url`、`video_url`、`audio_url` 中的 URL 必须是火山方舟服务器能访问到的公网地址（需自行配置可公网方位URl)
-2. **content 数组必须有 text 项** — 即使只有提示词也必须包含
+1. **素材地址** — 使用火山方舟能访问的公网地址或当前账号有权限使用的素材 ID。
+2. **编辑提示词** — 明确指明要编辑的视频和需要修改的内容，避免上游判定的任务类型与指定类型不符。
 3. **角色字段 `role`** — 用于告诉模型该素材的用途（如 `first_frame` 作为首帧、`reference_video` 作为参考视频），不影响必填校验
 4. **异步任务** — 提交后立即返回 `queued` 状态，需通过 `GET /s1/video/generations/:task_id` 轮询结果
 5. **查询响应格式** — 默认返回上游原始响应体；携带 `?format=ni` 参数时，返回 new-api 任务元数据（`data.ni`）和上游原始响应（`data.upstream`），两者明确区分

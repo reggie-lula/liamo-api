@@ -65,6 +65,7 @@ func GetVideoInputRatio(modelName, resolution string, hasVideo bool) (float64, b
 
 // seedanceTierPriceMap 官方分档价格（¥/百万tokens）。
 // key 说明: "low"=480p/720p 无视频, "low_video"=480p/720p 有视频,
+// Seedance 2.6 系列的 low 仅指 720p，Flash 的 480p 单独使用 "480p" 和 "480p_video"。
 //
 //	"high"=1080p 无视频, "high_video"=1080p 有视频；
 //	"ultra"=4k 无视频, "ultra_video"=4k 有视频。
@@ -98,6 +99,22 @@ var seedanceTierPriceMap = map[string]map[string]float64{
 	"doubao-seedance-2-5-flash-261115": {
 		"low":       46.0, // 480p/720p 无视频
 		"low_video": 28.0, // 480p/720p 有视频
+	},
+	"doubao-seedance-2-6-261215": {
+		"low":         70.0, // 720p
+		"low_video":   42.0,
+		"high":        77.0, // 1080p
+		"high_video":  46.0,
+		"ultra":       31.0, // 4K
+		"ultra_video": 19.0,
+	},
+	"doubao-seedance-2-6-flash-261215": {
+		"480p":       31.0,
+		"480p_video": 19.0,
+		"low":        28.0, // 720p
+		"low_video":  17.0,
+		"high":       25.0, // 1080p
+		"high_video": 15.0,
 	},
 }
 
@@ -193,15 +210,25 @@ func GetSeedanceTierPriceWithDiscount(modelName, tierKey string, userID int, now
 }
 
 // GetSeedanceTierPriceForUsage resolves the effective token price for a
-// validated task-plugin usage record. Unsupported high-resolution entries
-// retain the legacy fallback to the model's low tier.
+// validated task-plugin usage record. Only older models fall back to low.
 func GetSeedanceTierPriceForUsage(modelName, resolution string, hasVideo bool, userID int, now time.Time) (string, float64, bool) {
+	seedance26 := strings.HasPrefix(modelName, "doubao-seedance-2-6-")
 	tier := "low"
 	switch strings.ToLower(strings.TrimSpace(resolution)) {
+	case "480p":
+		if seedance26 {
+			tier = "480p"
+		}
+	case "", "720p":
+		// 默认分辨率为 720p。
 	case "1080p":
 		tier = "high"
 	case "4k":
 		tier = "ultra"
+	default:
+		if seedance26 {
+			return "", 0, false
+		}
 	}
 
 	key := tier
@@ -210,6 +237,9 @@ func GetSeedanceTierPriceForUsage(modelName, resolution string, hasVideo bool, u
 	}
 	if price, ok := GetSeedanceTierPriceWithDiscount(modelName, key, userID, now); ok {
 		return key, price, true
+	}
+	if seedance26 {
+		return "", 0, false
 	}
 
 	lowKey := "low"

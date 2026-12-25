@@ -1,13 +1,20 @@
+const omniResolutions = {
+  "doubao-seedance-2-5-260628": ["480p", "720p", "1080p", "4k"],
+  "doubao-seedance-2-5-flash-261115": ["480p", "720p"],
+  "doubao-seedance-2-6-261215": ["720p", "1080p", "4k"],
+  "doubao-seedance-2-6-flash-261215": ["480p", "720p", "1080p"],
+};
+
 export const meta = {
   apiVersion: 1,
   key: "doubao",
   name: "Doubao Video",
   icon: "Doubao.Color",
   description: {
-    en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
-    zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
+    en: "Volcengine Doubao Seedance video generation, editing and extension",
+    zh: "火山引擎豆包 Seedance 视频生成、编辑和延长",
   },
-  version: "1.0.2",
+  version: "1.1.0",
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: [
@@ -18,8 +25,7 @@ export const meta = {
     "doubao-seedance-2-0-260128",
     "doubao-seedance-2-0-fast-260128",
     "doubao-seedance-2-0-mini-260615",
-    "doubao-seedance-2-5-260628",
-    "doubao-seedance-2-5-flash-261115",
+    ...Object.keys(omniResolutions),
   ],
   fetchMode: "per_task",
   usageSchema: {
@@ -118,6 +124,77 @@ function normalizeResolution(value) {
 
 function hasVideo(content) {
   return Array.isArray(content) && content.some((item) => item && (item.type === "video_url" || Object.prototype.hasOwnProperty.call(item, "video_url")));
+}
+
+function supportsOmniTasks(model) {
+  return Object.prototype.hasOwnProperty.call(omniResolutions, model);
+}
+
+function videoAction(metadata, hasReference) {
+  const type = metadata && metadata.omni_reference_task_type;
+  if (type === "edit" || type === "extend") return "reference_to_video";
+  return hasReference ? "image_to_video" : "text_to_video";
+}
+
+// Ark uses -1 for automatic duration. The host only accepts non-negative
+// billing quantities, so keep this choice separate until the upstream call.
+function normalizeOmniRequest(req, model, source = req) {
+  if (!supportsOmniTasks(model)) return;
+  if (req.metadata !== undefined && (!req.metadata || typeof req.metadata !== "object" || Array.isArray(req.metadata)))
+    throw new Error("metadata must be an object");
+  const metadata = Object.assign({}, req.metadata);
+  for (const key of ["content", "omni_reference_task_type", "ratio", "resolution", "output_format"]) {
+    if (source[key] !== undefined) metadata[key] = source[key];
+  }
+  if (metadata.resolution !== undefined) metadata.resolution = trimmed(metadata.resolution).toLowerCase();
+  else if (source.size) metadata.resolution = normalizeResolution(source.size);
+
+  const duration = omniDuration(source, metadata);
+  delete metadata.duration;
+  delete req.duration;
+  delete req.seconds;
+  if (duration > 0) req.seconds = duration;
+  req.autoDuration = duration === -1;
+  req.metadata = metadata;
+}
+
+function omniDuration(req, metadata) {
+  let duration;
+  for (const value of [req.seconds, req.duration, metadata.duration]) {
+    if (value === undefined) continue;
+    const n = Number(value);
+    if ((typeof value !== "number" && typeof value !== "string") || !Number.isInteger(n) || (n !== -1 && (n < 4 || n > 30)))
+      throw new Error("duration must be -1 or an integer between 4 and 30");
+    if (duration !== undefined && duration !== n) throw new Error("conflicting duration and seconds");
+    duration = n;
+  }
+  return duration;
+}
+
+function applyOmniTaskOptions(body, model) {
+  const type = body.omni_reference_task_type;
+  if (type !== undefined && !["auto", "reference", "edit", "extend"].includes(type))
+    throw new Error("invalid omni_reference_task_type");
+  if (body.resolution !== undefined && !omniResolutions[model].includes(body.resolution))
+    throw new Error("unsupported resolution for " + model);
+
+  let videoCount = 0;
+  for (const item of body.content) {
+    if (!item || (item.type !== "video_url" && item.video_url === undefined)) continue;
+    const url = item.video_url && item.video_url.url;
+    if (item.type !== "video_url" || item.role !== "reference_video" || typeof url !== "string" || !url.trim())
+      throw new Error("video_url requires a reference_video role and a non-empty video_url.url");
+    videoCount++;
+  }
+  if (videoCount > (model.includes("-flash-") ? 5 : 10)) throw new Error("too many reference videos");
+  if (type !== "edit" && type !== "extend") return;
+  if (!videoCount) throw new Error(type + " requires a reference_video");
+  if (body.ratio !== undefined && body.ratio !== "adaptive") throw new Error(type + " requires ratio=adaptive");
+  body.ratio = "adaptive";
+  if (type === "edit") {
+    if (body.duration !== undefined && body.duration !== -1) throw new Error("edit requires duration=-1");
+    body.duration = -1;
+  }
 }
 
 // Max-pixel 16:9 dimensions per resolution tier. Used when ratio is absent or
@@ -227,7 +304,9 @@ export const native = {
     };
     const seconds = Number(body.duration);
     if (Number.isFinite(seconds) && seconds > 0) requestBody.seconds = seconds;
-    const intent = { kind: "submit", model: model, action: hasReference ? "image_to_video" : "text_to_video", requestBody: requestBody };
+    if (supportsOmniTasks(model)) requestBody.nativeContent = true;
+    normalizeOmniRequest(requestBody, model);
+    const intent = { kind: "submit", model: model, action: videoAction(body, hasReference), requestBody: requestBody };
     const originTaskIds = draftTaskIds(content);
     if (originTaskIds.length) intent.originTaskIds = originTaskIds;
     return intent;
@@ -250,25 +329,45 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
+  const model = supportsOmniTasks(ctx.upstreamModel) ? ctx.upstreamModel : ctx.model || req.model;
   const metadata = req.metadata || {};
   const body = Object.assign({ model: req.model || "", content: [] }, metadata);
+  if (supportsOmniTasks(model)) {
+    if (!Array.isArray(body.content)) throw new Error("content must be an array");
+    const duration = omniDuration(req, metadata);
+    if (duration !== undefined) body.duration = duration;
+    else if (req.autoDuration === true) body.duration = -1;
+    if (!body.resolution && req.size) body.resolution = normalizeResolution(req.size);
+    applyOmniTaskOptions(body, model);
+  } else {
+    const seconds = Number.parseInt(req.seconds || "", 10);
+    if (seconds > 0) body.duration = seconds;
+  }
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
-  for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
+  for (const url of images) {
+    const image = { type: "image_url", image_url: { url: url } };
+    if (body.omni_reference_task_type === "edit" || body.omni_reference_task_type === "extend") image.role = "reference_image";
+    imageContent.push(image);
+  }
   const metadataContent = Array.isArray(body.content) ? body.content : [];
-  body.content = imageContent.concat(metadataContent).filter((item) => item && item.type !== "text");
-  const hasReference = body.content.length > 0;
-  if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
-  if (Array.isArray(body.content)) body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
-  const seconds = Number.parseInt(req.seconds || "", 10);
-  if (seconds > 0) body.duration = seconds;
+  const content = imageContent.concat(metadataContent).filter(Boolean);
+  const hasReference = content.some((item) => item.type !== "text");
+  // Keep native text and reference order intact for positional @video1 / @image1 prompts.
+  if (supportsOmniTasks(model) && (req.nativeContent || !trimmed(req.prompt))) {
+    body.content = content;
+  } else {
+    body.content = content.filter((item) => item.type !== "text");
+    if (trimmed(req.prompt) || !hasReference) body.content.push({ type: "text", text: req.prompt || "" });
+  }
+  body.content = rewriteDraftTaskContent(body.content, ctx.originTasks);
   body.model = ctx.upstreamModel || body.model;
   return {
     url: ctx.baseUrl + "/api/v3/contents/generations/tasks",
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
     body: body,
-    action: hasReference ? "image_to_video" : "text_to_video",
+    action: videoAction(body, hasReference),
     rewriteModel: body.model,
   };
 }
@@ -285,7 +384,11 @@ export function extractUsage(ctx) {
     const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
+  const omni = supportsOmniTasks(ctx.upstreamModel) || supportsOmniTasks(ctx.model || req.model);
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
+  // Automatic output may be up to 30 seconds. Ignore frame hints for these
+  // models, which only accept duration. Completion replaces the estimate.
+  if (omni && seconds <= 0) seconds = 30;
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : 15;
@@ -295,7 +398,7 @@ export function extractUsage(ctx) {
   const rawResolution = metadata.resolution || req.size;
   const raw = trimmed(rawResolution).toLowerCase();
   const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  const resolution = recognized ? normalizeResolution(rawResolution) : "1080p";
+  const resolution = recognized || omni ? normalizeResolution(rawResolution) : "1080p";
   return {
     tokens: estimateTokens(seconds, resolution),
     resolution: resolution,
@@ -393,8 +496,10 @@ export const protocols = {
       if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.seconds = req.seconds;
       else if (Object.prototype.hasOwnProperty.call(req, "duration")) requestBody.seconds = req.duration;
       if (Object.prototype.hasOwnProperty.call(req, "size")) requestBody.size = req.size;
-      const intent = { kind: "submit", model: model, action: images.length ? "image_to_video" : "text_to_video", requestBody: requestBody };
-      const originTaskIds = draftTaskIds(metadata.content);
+      normalizeOmniRequest(requestBody, ctx.upstreamModel || model, req);
+      const hasReference = images.length || hasVideo(requestBody.metadata.content);
+      const intent = { kind: "submit", model: model, action: videoAction(requestBody.metadata, hasReference), requestBody: requestBody };
+      const originTaskIds = draftTaskIds(requestBody.metadata.content);
       if (originTaskIds.length) intent.originTaskIds = originTaskIds;
       return intent;
     },
@@ -452,50 +557,38 @@ const legacyRenderers = {
 protocols.openai_video = {
   decodeRequest: function (ctx) {
     if (!ctx.body || (ctx.body.kind !== "json" && ctx.body.kind !== "multipart")) throw new Error("JSON or multipart body required");
+    const req = {};
     if (ctx.body.kind === "json") {
       if (!ctx.body.value || Array.isArray(ctx.body.value)) throw new Error("JSON object required");
-      const req = ctx.body.value;
-      const seconds = req.seconds === undefined ? req.duration : req.seconds;
-      if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
-        throw new Error("seconds must be between 1 and 3600");
-      return {
-        kind: "submit",
-        model: ctx.model,
-        action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
-        requestBody: Object.assign({}, req, { model: ctx.model }),
-      };
-    }
-    const first = function (name) {
-      const values = (ctx.body.fields || {})[name] || [];
-      if (values.length > 1) throw new Error(name + " must be provided once");
-      return values[0];
-    };
-    const req = {};
-    const fields = ctx.body.fields || {};
-    for (const name of Object.keys(fields)) {
-      req[name] = first(name);
-    }
-    if (req.metadata !== undefined) {
-      let parsed;
-      try {
-        parsed = JSON.parse(req.metadata);
-      } catch (e) {
-        throw new Error("metadata must be a JSON object string");
+      Object.assign(req, ctx.body.value);
+    } else {
+      const fields = ctx.body.fields || {};
+      for (const name of Object.keys(fields)) {
+        if (fields[name].length > 1) throw new Error(name + " must be provided once");
+        req[name] = fields[name][0];
       }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("metadata must be a JSON object string");
-      req.metadata = parsed;
+      if (req.metadata !== undefined) {
+        try {
+          req.metadata = JSON.parse(req.metadata);
+        } catch (e) {
+          throw new Error("metadata must be a JSON object string");
+        }
+        if (!req.metadata || typeof req.metadata !== "object" || Array.isArray(req.metadata)) throw new Error("metadata must be a JSON object string");
+      }
+      if ((ctx.body.files || []).length) throw new Error("Doubao requires image and video references to be URLs inside metadata.content");
+      if (req.seconds !== undefined) req.seconds = Number(req.seconds);
+      else if (req.duration !== undefined) req.seconds = Number(req.duration);
     }
-    if ((ctx.body.files || []).length) throw new Error("Doubao requires image and video references to be URLs inside metadata.content");
-    if (req.seconds !== undefined) req.seconds = Number(req.seconds);
-    else if (req.duration !== undefined) req.seconds = Number(req.duration);
+    req.model = ctx.model;
+    normalizeOmniRequest(req, ctx.upstreamModel || ctx.model);
     const seconds = req.seconds === undefined ? req.duration : req.seconds;
     if (seconds !== undefined && (!Number.isFinite(Number(seconds)) || Number(seconds) <= 0 || Number(seconds) > 3600))
       throw new Error("seconds must be between 1 and 3600");
     return {
       kind: "submit",
       model: ctx.model,
-      action: req.input_reference || req.image ? "image_to_video" : "text_to_video",
-      requestBody: Object.assign({}, req, { model: ctx.model }),
+      action: videoAction(req.metadata, req.input_reference || req.image || hasVideo(req.metadata && req.metadata.content)),
+      requestBody: req,
     };
   },
   render: function (ctx, task) {

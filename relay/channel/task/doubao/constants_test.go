@@ -50,6 +50,46 @@ func TestSeedanceTierPriceMapLatestPricing(t *testing.T) {
 	assert.Equal(t, map[string]float64{"low": 46.0, "low_video": 28.0}, flash)
 }
 
+func TestSeedance26UsagePrices(t *testing.T) {
+	const standard = "doubao-seedance-2-6-261215"
+	const flash = "doubao-seedance-2-6-flash-261215"
+	// Flash uses list prices even during the provider's introductory offer.
+	at := time.Date(2026, time.December, 25, 12, 0, 0, 0, seedanceBeijingLocation)
+	for _, tc := range []struct {
+		model, resolution, tier string
+		withoutVideo, withVideo float64
+	}{
+		{standard, "", "low", 70, 42},
+		{standard, "720p", "low", 70, 42},
+		{standard, "1080p", "high", 77, 46},
+		{standard, "4K", "ultra", 31, 19},
+		{flash, "480p", "480p", 31, 19},
+		{flash, "720p", "low", 28, 17},
+		{flash, "1080p", "high", 25, 15},
+	} {
+		t.Run(tc.model+"/"+tc.resolution, func(t *testing.T) {
+			prices, ok := GetSeedanceTierPrice(tc.model)
+			require.True(t, ok)
+			assert.Equal(t, tc.withoutVideo, prices[tc.tier])
+			assert.Equal(t, tc.withVideo, prices[tc.tier+"_video"])
+			tier, price, ok := GetSeedanceTierPriceForUsage(tc.model, tc.resolution, false, 1, at)
+			require.True(t, ok)
+			assert.Equal(t, tc.tier, tier)
+			assert.Equal(t, tc.withoutVideo, price)
+			tier, price, ok = GetSeedanceTierPriceForUsage(tc.model, tc.resolution, true, 1, at)
+			require.True(t, ok)
+			assert.Equal(t, tc.tier+"_video", tier)
+			assert.Equal(t, tc.withVideo, price)
+		})
+	}
+	for _, tc := range []struct{ model, resolution string }{{standard, "480p"}, {flash, "4k"}, {flash, "8k"}} {
+		for _, video := range []bool{false, true} {
+			_, _, ok := GetSeedanceTierPriceForUsage(tc.model, tc.resolution, video, 1, at)
+			assert.False(t, ok, "%s %s must not fall back to 720p", tc.model, tc.resolution)
+		}
+	}
+}
+
 func TestSeedanceVideoInputRatios(t *testing.T) {
 	ratio, ok := GetVideoInputRatio("doubao-seedance-2-0-260128", "4K", true)
 	require.True(t, ok)
