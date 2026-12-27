@@ -60,6 +60,7 @@ type BillingSnapshot struct {
 	EstimatedTier             string         `json:"estimated_tier"`
 	QuotaPerUnit              float64        `json:"quota_per_unit"`
 	ExprVersion               int            `json:"expr_version"`
+	Seedance                  map[string]any `json:"seedance,omitempty"`
 	TaskUsageBilling          bool           `json:"task_usage_billing,omitempty"`
 	UsageFacts                map[string]any `json:"usage_facts,omitempty"`
 }

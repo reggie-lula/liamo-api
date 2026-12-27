@@ -3,6 +3,7 @@ package plugins_test
 import "testing"
 
 func TestDoubaoResponsesProtocol(t *testing.T) {
+	useDoubaoExport(t)
 	testVideoResponsesProtocol(t, videoResponsesTestCase{
 		pluginKey: "doubao",
 		model:     "doubao-seedance-2-0-260128",

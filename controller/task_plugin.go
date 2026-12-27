@@ -748,6 +748,9 @@ func syncTaskPluginsOnceContext(ctx context.Context) error {
 }
 
 func SyncTaskPluginsOnce() {
+	if err := SyncSeedance(); err != nil {
+		common.SysError("sync Seedance: " + err.Error())
+	}
 	if err := syncTaskPluginsOnce(); err != nil {
 		common.SysError(err.Error())
 	}

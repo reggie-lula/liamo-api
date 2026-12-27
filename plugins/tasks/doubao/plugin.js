@@ -1,9 +1,9 @@
-const omniResolutions = {
-  "doubao-seedance-2-5-260628": ["480p", "720p", "1080p", "4k"],
-  "doubao-seedance-2-5-flash-261115": ["480p", "720p"],
-  "doubao-seedance-2-6-261215": ["720p", "1080p", "4k"],
-  "doubao-seedance-2-6-flash-261215": ["480p", "720p", "1080p"],
-};
+const profiles = /*managed*/ {};
+// Retain the original keys for 1.x and for usage records from older tasks.
+const dimensions = Object.assign({
+  "480p": [854, 480], "720p": [1280, 720], "1080p": [1920, 1080], "4k": [3840, 2160],
+}, /*dimensions*/ {});
+const resolutionNames = Object.keys(dimensions);
 
 export const meta = {
   apiVersion: 1,
@@ -22,10 +22,7 @@ export const meta = {
     "doubao-seedance-1-0-lite-t2v",
     "doubao-seedance-1-0-lite-i2v",
     "doubao-seedance-1-5-pro-251215",
-    "doubao-seedance-2-0-260128",
-    "doubao-seedance-2-0-fast-260128",
-    "doubao-seedance-2-0-mini-260615",
-    ...Object.keys(omniResolutions),
+    ...Object.keys(profiles).filter(id => !profiles[id].removed),
   ],
   fetchMode: "per_task",
   usageSchema: {
@@ -38,7 +35,7 @@ export const meta = {
       },
     },
     resolution: {
-      enum: ["480p", "720p", "1080p", "4k"],
+      enum: resolutionNames,
       description: {
         en: "Output video resolution; Seedance token unit price varies by resolution tier.",
         zh: "输出视频分辨率；Seedance token 单价随分辨率档位变化。",
@@ -110,12 +107,19 @@ function rewriteDraftTaskContent(content, originTasks) {
   });
 }
 
-function normalizeResolution(value) {
+function normalizeResolution(value, model) {
   const raw = trimmed(value).toLowerCase();
-  if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
+  if (resolutionNames.includes(raw) || /^[0-9]+[pk]$/.test(raw)) return raw;
   const parts = raw.replace("*", "x").split("x");
   if (parts.length !== 2) return "720p";
   const max = Math.max(Number(parts[0]), Number(parts[1]));
+  const min = Math.min(Number(parts[0]), Number(parts[1]));
+  const profile = profiles[model];
+  if (profile) {
+    const exact = profile.resolutions.find(r => dimensions[r][0] === max && dimensions[r][1] === min);
+    if (exact) return exact;
+    if (max > 3840) throw new Error("unsupported size for " + model);
+  }
   if (max >= 3840) return "4k";
   if (max >= 1920) return "1080p";
   if (max >= 1280) return "720p";
@@ -127,7 +131,7 @@ function hasVideo(content) {
 }
 
 function supportsOmniTasks(model) {
-  return Object.prototype.hasOwnProperty.call(omniResolutions, model);
+  return Object.prototype.hasOwnProperty.call(profiles, model) && !profiles[model].legacy;
 }
 
 function videoAction(metadata, hasReference) {
@@ -139,7 +143,14 @@ function videoAction(metadata, hasReference) {
 // Ark uses -1 for automatic duration. The host only accepts non-negative
 // billing quantities, so keep this choice separate until the upstream call.
 function normalizeOmniRequest(req, model, source = req) {
-  if (!supportsOmniTasks(model)) return;
+  if (!supportsOmniTasks(model)) {
+    if (profiles[model]) {
+      const resolution = source.resolution === undefined ? req.metadata && req.metadata.resolution : source.resolution;
+      if (resolution !== undefined) req.metadata = Object.assign({}, req.metadata, { resolution: trimmed(resolution).toLowerCase() });
+      delete req.resolution;
+    }
+    return;
+  }
   if (req.metadata !== undefined && (!req.metadata || typeof req.metadata !== "object" || Array.isArray(req.metadata)))
     throw new Error("metadata must be an object");
   const metadata = Object.assign({}, req.metadata);
@@ -147,9 +158,10 @@ function normalizeOmniRequest(req, model, source = req) {
     if (source[key] !== undefined) metadata[key] = source[key];
   }
   if (metadata.resolution !== undefined) metadata.resolution = trimmed(metadata.resolution).toLowerCase();
-  else if (source.size) metadata.resolution = normalizeResolution(source.size);
+  else if (source.size) metadata.resolution = normalizeResolution(source.size, model);
 
-  const duration = omniDuration(source, metadata);
+  const duration = omniDuration(source, metadata, model);
+  delete req.resolution;
   delete metadata.duration;
   delete req.duration;
   delete req.seconds;
@@ -158,13 +170,14 @@ function normalizeOmniRequest(req, model, source = req) {
   req.metadata = metadata;
 }
 
-function omniDuration(req, metadata) {
+function omniDuration(req, metadata, model) {
+  const profile = profiles[model];
   let duration;
   for (const value of [req.seconds, req.duration, metadata.duration]) {
     if (value === undefined) continue;
     const n = Number(value);
-    if ((typeof value !== "number" && typeof value !== "string") || !Number.isInteger(n) || (n !== -1 && (n < 4 || n > 30)))
-      throw new Error("duration must be -1 or an integer between 4 and 30");
+    if ((typeof value !== "number" && typeof value !== "string") || !Number.isInteger(n) || (n === -1 ? !profile.auto : n < profile.min_seconds || n > profile.max_seconds))
+      throw new Error("duration must be " + (profile.auto ? "-1 or " : "") + "an integer between " + profile.min_seconds + " and " + profile.max_seconds);
     if (duration !== undefined && duration !== n) throw new Error("conflicting duration and seconds");
     duration = n;
   }
@@ -175,8 +188,10 @@ function applyOmniTaskOptions(body, model) {
   const type = body.omni_reference_task_type;
   if (type !== undefined && !["auto", "reference", "edit", "extend"].includes(type))
     throw new Error("invalid omni_reference_task_type");
-  if (body.resolution !== undefined && !omniResolutions[model].includes(body.resolution))
-    throw new Error("unsupported resolution for " + model);
+  const profile = profiles[model];
+  if (!profile.auto && body.duration === -1) throw new Error("automatic duration disabled");
+  if ((type === "edit" && !profile.edit) || (type === "extend" && !profile.extend))
+    throw new Error("unsupported task type for " + model);
 
   let videoCount = 0;
   for (const item of body.content) {
@@ -186,7 +201,7 @@ function applyOmniTaskOptions(body, model) {
       throw new Error("video_url requires a reference_video role and a non-empty video_url.url");
     videoCount++;
   }
-  if (videoCount > (model.includes("-flash-") ? 5 : 10)) throw new Error("too many reference videos");
+  if (videoCount > profile.max_videos) throw new Error("too many reference videos");
   if (type !== "edit" && type !== "extend") return;
   if (!videoCount) throw new Error(type + " requires a reference_video");
   if (body.ratio !== undefined && body.ratio !== "adaptive") throw new Error(type + " requires ratio=adaptive");
@@ -201,33 +216,10 @@ function applyOmniTaskOptions(body, model) {
 // adaptive so the submit-time estimate overestimates rather than underestimates.
 // Official Ark formula: tokens = seconds × width × height × 24 / 1024.
 // Video input duration is omitted; extractUsageOnComplete overlays the real bill.
-function resolutionMaxPixels(resolution) {
-  if (resolution === "480p") return [854, 480];
-  if (resolution === "1080p") return [1920, 1080];
-  if (resolution === "4k") return [3840, 2160];
-  return [1280, 720];
-}
-
 function estimateTokens(seconds, resolution) {
-  const dims = resolutionMaxPixels(resolution);
+  const dims = dimensions[resolution];
+  if (!Array.isArray(dims)) throw new Error("unknown resolution");
   return (seconds * dims[0] * dims[1] * 24) / 1024;
-}
-
-function videoInputRatio(model, resolution, content) {
-  const video = hasVideo(content);
-  const res = trimmed(resolution).toLowerCase();
-  if (model === "doubao-seedance-2-5-260628") {
-    if (res === "1080p") return video ? 7.0 / 10.7 : 11.7 / 10.7;
-    return video ? 42 / 70 : 1;
-  }
-  if (model === "doubao-seedance-2-0-260128") {
-    if (res === "1080p") return video ? 31 / 46 : 51 / 46;
-    if (res === "4k") return video ? 16 / 46 : 26 / 46;
-    return video ? 28 / 46 : 1;
-  }
-  if (model === "doubao-seedance-2-0-fast-260128") return video ? 22 / 37 : 1;
-  if (model === "doubao-seedance-2-0-mini-260615") return video ? 14 / 23 : 1;
-  return 1;
 }
 
 function responsesInput(req) {
@@ -329,15 +321,28 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
-  const model = supportsOmniTasks(ctx.upstreamModel) ? ctx.upstreamModel : ctx.model || req.model;
+  const model = profiles[ctx.upstreamModel] ? ctx.upstreamModel : ctx.model || req.model;
   const metadata = req.metadata || {};
-  const body = Object.assign({ model: req.model || "", content: [] }, metadata);
+  for (const id of [ctx.model, ctx.upstreamModel, req.model]) {
+    if (/^doubao-seedance-(?:[2-9]|[1-9][0-9]+)-/i.test(id) && !profiles[id])
+      throw new Error("Seedance model is not configured");
+    if (profiles[id] && !profiles[id].enabled) throw new Error("Seedance model is disabled");
+  }
+  const body = Object.assign({ content: [] }, metadata, { model: req.model || "" });
+  const profile = profiles[model];
+  if (profile) {
+    if (body.resolution !== undefined) body.resolution = trimmed(body.resolution).toLowerCase();
+    else if (req.size) body.resolution = normalizeResolution(req.size, model);
+    else if (profile.default_resolution) body.resolution = profile.default_resolution;
+    if (body.resolution !== undefined && !profile.resolutions.includes(body.resolution))
+      throw new Error("unsupported resolution for " + model);
+  }
   if (supportsOmniTasks(model)) {
     if (!Array.isArray(body.content)) throw new Error("content must be an array");
-    const duration = omniDuration(req, metadata);
+    const duration = omniDuration(req, metadata, model);
     if (duration !== undefined) body.duration = duration;
     else if (req.autoDuration === true) body.duration = -1;
-    if (!body.resolution && req.size) body.resolution = normalizeResolution(req.size);
+    if (!body.resolution && req.size) body.resolution = normalizeResolution(req.size, model);
     applyOmniTaskOptions(body, model);
   } else {
     const seconds = Number.parseInt(req.seconds || "", 10);
@@ -381,26 +386,38 @@ export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    // Only per-call aliases reach this hook. Managed requests use a frozen token price.
+    const profile = profiles[ctx.upstreamModel || ctx.model];
+    if (!profile) return null;
+    const r = trimmed(metadata.resolution).toLowerCase() || profile.default_resolution || "720p";
+    const pair = profile.alias_ratios[r];
+    if (!pair) return null;
+    const ratio = hasVideo(metadata.content) ? pair.video : pair.normal;
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
-  const omni = supportsOmniTasks(ctx.upstreamModel) || supportsOmniTasks(ctx.model || req.model);
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
   // Automatic output may be up to 30 seconds. Ignore frame hints for these
   // models, which only accept duration. Completion replaces the estimate.
-  if (omni && seconds <= 0) seconds = 30;
+  const model = profiles[ctx.upstreamModel] ? ctx.upstreamModel : ctx.model || req.model;
+  const profile = profiles[model];
+  const omni = supportsOmniTasks(model);
+  if (omni && seconds <= 0) seconds = profile.max_seconds;
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : 15;
   }
   if (seconds <= 0) seconds = 5;
   seconds = Math.min(seconds, 3600);
-  const rawResolution = metadata.resolution || req.size;
+  const rawResolution = metadata.resolution || req.size || (profile && profile.default_resolution);
   const raw = trimmed(rawResolution).toLowerCase();
-  const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  const resolution = recognized || omni ? normalizeResolution(rawResolution) : "1080p";
+  const recognized = resolutionNames.includes(raw) || raw.replace("*", "x").split("x").length === 2;
+  // 2.0 historically estimated omitted sizes at 1080p, even on low-only
+  // models. Keep the estimate and charge the configured tier separately.
+  const estimated = recognized || omni ? normalizeResolution(rawResolution, model) : "1080p";
+  const resolution = !raw && profile && !profile.resolutions.includes(estimated) ? "720p" : estimated;
+  if (profile && !profile.resolutions.includes(resolution)) throw new Error("unsupported resolution for " + model);
   return {
-    tokens: estimateTokens(seconds, resolution),
+    tokens: estimateTokens(seconds, estimated) * (profile ? profile.estimate_factor : 1),
     resolution: resolution,
     video_input: hasVideo(metadata.content) ? "video" : "none",
   };
@@ -465,7 +482,7 @@ export function extractUsageOnComplete(task, taskResult, body) {
   if (Number.isFinite(tokens) && tokens > 0) facts.tokens = tokens;
   const content = body.content || {};
   const resolution = trimmed(content.resolution || body.resolution).toLowerCase();
-  if (["480p", "720p", "1080p", "4k"].includes(resolution)) facts.resolution = resolution;
+  if (resolutionNames.includes(resolution)) facts.resolution = resolution;
   return facts;
 }
 
@@ -490,7 +507,7 @@ export const protocols = {
       if (!prompt && images.length === 0) throw new Error("input is required");
       const metadata = Object.assign({}, req.metadata || {});
       if (Object.prototype.hasOwnProperty.call(req, "resolution")) metadata.resolution = req.resolution;
-      else if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size);
+      else if (req.size && !metadata.resolution) metadata.resolution = normalizeResolution(req.size, model);
       const requestBody = { model: model, prompt: prompt, metadata: metadata };
       if (images.length) requestBody.images = images;
       if (Object.prototype.hasOwnProperty.call(req, "seconds")) requestBody.seconds = req.seconds;

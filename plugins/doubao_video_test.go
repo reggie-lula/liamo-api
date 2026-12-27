@@ -10,15 +10,37 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/internal/seedancetest"
 	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relay/channel/task/doubao"
 	jsadaptor "github.com/QuantumNous/new-api/relay/channel/task/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/setting/seedance"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func useDoubaoExport(t *testing.T) {
+	t.Helper()
+	original := seedance.Active()
+	oldSource, err := plugins.DoubaoSource(&original.Config)
+	require.NoError(t, err)
+	version := &seedance.Version{Revision: 1, Config: seedancetest.Load(t)}
+	source, err := plugins.DoubaoSource(&version.Config)
+	require.NoError(t, err)
+	_, err = jsplugin.DefaultRegistry.RegisterFactory(source, jsplugin.Options{Key: "doubao", Seedance: version})
+	require.NoError(t, err)
+	seedance.Publish(version)
+	t.Cleanup(func() {
+		seedance.Publish(original)
+		_, err := jsplugin.DefaultRegistry.RegisterFactory(oldSource, jsplugin.Options{Key: "doubao", Seedance: original})
+		require.NoError(t, err)
+	})
+}
 
 // Exercise the real decoder and the host's usage validation before inspecting
 // the upstream payload. In particular, Ark's -1 must never be a multiplier.
@@ -73,7 +95,60 @@ func decodeDoubaoVideo(t *testing.T, request *http.Request, model string) (*gin.
 	return c, adaptor, info
 }
 
+func TestDoubaoUnconfiguredModelsCannotFallBackToGeneralPricing(t *testing.T) {
+	cfg := seedance.DefaultConfig()
+	source, err := plugins.DoubaoSource(&cfg)
+	require.NoError(t, err)
+	plugin, err := jsplugin.NewRegistry().RegisterFactory(source, jsplugin.Options{Key: "doubao", Seedance: &seedance.Version{Config: cfg}})
+	require.NoError(t, err)
+	require.Contains(t, plugin.Meta.Models, "doubao-seedance-1-0-pro-250528")
+	for _, m := range seedancetest.Load(t).Models {
+		assert.NotContains(t, plugin.Meta.Models, m.ID)
+		for _, model := range []string{m.ID, "partner-alias"} {
+			_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+				"model": model, "upstreamModel": m.ID, "requestBody": map[string]any{"model": model, "prompt": "rain"},
+			})
+			require.ErrorContains(t, err, "not configured")
+		}
+	}
+}
+
+func TestDoubaoImportedPerCallAliasRatios(t *testing.T) {
+	useDoubaoExport(t)
+	plugin, ok := jsplugin.DefaultRegistry.Get("doubao")
+	require.True(t, ok)
+	for _, tc := range []struct {
+		model, resolution string
+		video             bool
+		want              float64
+	}{
+		{"doubao-seedance-2-0-260128", "1080p", false, 51.0 / 46.0},
+		{"doubao-seedance-2-0-mini-260615", "", true, 14.0 / 23.0},
+		{"doubao-seedance-2-5-260628", "1080p", false, 11.7 / 10.7},
+		{"doubao-seedance-2-5-260628", "1080p", true, 7.0 / 10.7},
+		{"doubao-seedance-2-5-260628", "4k", true, 42.0 / 70.0},
+		{"doubao-seedance-2-6-flash-261215", "480p", true, 1},
+	} {
+		metadata := map[string]any{"resolution": tc.resolution}
+		if tc.video {
+			metadata["content"] = []any{map[string]any{"type": "video_url"}}
+		}
+		ratios, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model": "partner-alias", "upstreamModel": tc.model, "usagePurpose": "billing_ratios",
+			"requestBody": map[string]any{"metadata": metadata},
+		})
+		require.NoError(t, err)
+		if tc.want == 1 {
+			assert.Nil(t, ratios)
+			continue
+		}
+		require.IsType(t, map[string]any{}, ratios)
+		assert.InDelta(t, tc.want, ratios.(map[string]any)["video_input_ratio"], 1e-12)
+	}
+}
+
 func TestDoubaoSeedanceVideoEdit(t *testing.T) {
+	useDoubaoExport(t)
 	for _, tc := range []struct {
 		model, path, resolution string
 		price, tokens           float64
@@ -144,6 +219,7 @@ func TestDoubaoSeedanceVideoEdit(t *testing.T) {
 }
 
 func TestDoubaoSeedance26TextToVideo(t *testing.T) {
+	useDoubaoExport(t)
 	payload := map[string]any{
 		"model":    "doubao-seedance-2-6-261215",
 		"content":  []any{map[string]any{"type": "text", "text": "雨后的街道"}},
@@ -159,6 +235,7 @@ func TestDoubaoSeedance26TextToVideo(t *testing.T) {
 }
 
 func TestDoubaoSeedanceMultipartEditDuration(t *testing.T) {
+	useDoubaoExport(t)
 	const model = "doubao-seedance-2-6-flash-261215"
 	const metadata = `{"duration":-1,"omni_reference_task_type":"edit","content":[{"type":"video_url","role":"reference_video","video_url":{"url":"asset://source"}}]}`
 	for _, seconds := range []string{"-1", "5"} {
@@ -189,6 +266,7 @@ func TestDoubaoSeedanceMultipartEditDuration(t *testing.T) {
 }
 
 func TestDoubaoSeedanceDurationAndDefaultResolution(t *testing.T) {
+	useDoubaoExport(t)
 	for _, tc := range []struct {
 		taskType             string
 		duration             any
@@ -233,6 +311,7 @@ func TestDoubaoSeedanceDurationAndDefaultResolution(t *testing.T) {
 }
 
 func TestDoubaoSeedanceOmniConstraints(t *testing.T) {
+	useDoubaoExport(t)
 	video := map[string]any{"type": "video_url", "role": "reference_video", "video_url": map[string]any{"url": "https://cdn.example/video.mp4"}}
 	for _, tc := range []struct {
 		name   string
@@ -265,4 +344,138 @@ func TestDoubaoSeedanceOmniConstraints(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
 		})
 	}
+}
+
+// Exercise the factory's real protocol routing across a price change, a failed
+// publish and a disable. No upstream request or balance mutation is needed.
+func TestSeedanceManagedPluginGeneration(t *testing.T) {
+	original := seedance.Active()
+	originalSource, err := plugins.DoubaoSource(&original.Config)
+	require.NoError(t, err)
+	registry := jsplugin.DefaultRegistry
+	t.Cleanup(func() {
+		_, err := registry.RegisterFactory(originalSource, jsplugin.Options{Key: "doubao", Seedance: original})
+		require.NoError(t, err)
+	})
+	const id = "doubao-seedance-2-7-test"
+	cfg := seedancetest.Load(t)
+	clone := cfg.Models[6]
+	clone.ID = id
+	clone.MaxSeconds = 12
+	clone.Edit = false
+	clone.Prices = map[string]seedance.Rate{"480p": {Normal: 20, Video: 10}, "720p": {Normal: 30, Video: 15}}
+	cfg.Models = append(cfg.Models, clone)
+	require.NoError(t, cfg.Validate())
+	source, err := plugins.DoubaoSource(&cfg)
+	require.NoError(t, err)
+	assert.NotContains(t, source, cfg.Campaigns[0].Name)
+	assert.NotContains(t, source, "user_ids")
+	v1 := &seedance.Version{Revision: 1, Config: cfg}
+	_, err = registry.CommitFactory(source, jsplugin.Options{Key: "doubao", Seedance: v1}, func() error { return nil })
+	require.NoError(t, err)
+	payload := map[string]any{"model": id, "prompt": "snow", "seconds": 5, "resolution": "480p"}
+	c, adaptor, info := prepareDoubaoVideo(t, "/v1/videos", payload)
+	require.False(t, c.IsAborted())
+	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+	facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, 48037.5, facts["tokens"], "do not round before quota conversion")
+	tooLong, _, _ := prepareDoubaoVideo(t, "/v1/videos", map[string]any{"model": id, "prompt": "snow", "seconds": 13})
+	require.True(t, tooLong.IsAborted())
+	blocked, blockedAdaptor, blockedInfo := prepareDoubaoVideo(t, "/v1/videos", map[string]any{"model": id, "prompt": "snow", "resolution": "1080p"})
+	if !blocked.IsAborted() {
+		require.NotNil(t, blockedAdaptor.ValidateRequestAndSetAction(blocked, blockedInfo))
+	}
+	cfg2 := seedancetest.Load(t)
+	clone.Enabled = false
+	cfg2.Models = append(cfg2.Models, clone)
+	disabled, err := plugins.DoubaoSource(&cfg2)
+	require.NoError(t, err)
+	opts := jsplugin.Options{Key: "doubao", Seedance: &seedance.Version{Revision: 2, Config: cfg2}}
+	_, err = registry.CommitFactory(disabled, opts, func() error { return assert.AnError })
+	require.ErrorIs(t, err, assert.AnError)
+	current, ok := registry.Get("doubao")
+	require.True(t, ok)
+	assert.Same(t, v1, current.Seedance)
+	_, err = registry.CommitFactory(disabled, opts, func() error { return nil })
+	require.NoError(t, err)
+	disabledCtx, disabledAdaptor, disabledInfo := prepareDoubaoVideo(t, "/v1/videos", payload)
+	if !disabledCtx.IsAborted() {
+		require.NotNil(t, disabledAdaptor.ValidateRequestAndSetAction(disabledCtx, disabledInfo))
+	}
+	quote, ok := adaptor.SeedanceVersion().Config.Resolve(id, "480p", false, 0, "", time.Now())
+	require.True(t, ok)
+	assert.Equal(t, 20.0, quote.Price)
+}
+
+func TestSeedanceDynamicTierAndRemoval(t *testing.T) {
+	original := seedance.Active()
+	source, err := plugins.DoubaoSource(&original.Config)
+	require.NoError(t, err)
+	registry := jsplugin.DefaultRegistry
+	t.Cleanup(func() {
+		_, err := registry.RegisterFactory(source, jsplugin.Options{Key: "doubao", Seedance: original})
+		require.NoError(t, err)
+	})
+	const id = "doubao-seedance-3-0-test"
+	cfg := seedancetest.Load(t)
+	m := cfg.Models[6]
+	m.ID = id
+	m.Prices = map[string]seedance.Rate{"8k": {Normal: 40, Video: 20}, "1440p": {Normal: 25, Video: 15}}
+	m.DefaultResolution = "8k"
+	cfg.Models = append(cfg.Models, m)
+	cfg.Campaigns = append(cfg.Campaigns, seedance.Campaign{Name: "8K offer", Enabled: true, Models: []string{id}, Resolutions: []string{"8k"}, Input: "none", Audience: "all", End: "2027-07-01T00:00", Multiplier: 0.5})
+	require.NoError(t, cfg.Validate())
+	managed, err := plugins.DoubaoSource(&cfg)
+	require.NoError(t, err)
+	plugin, err := registry.RegisterFactory(managed, jsplugin.Options{Key: "doubao", Seedance: &seedance.Version{Revision: 1, Config: cfg}})
+	require.NoError(t, err)
+	require.Contains(t, plugin.Meta.Models, id)
+	require.Contains(t, plugin.Meta.UsageSchema["resolution"].Enum, "8k")
+	for _, payload := range []map[string]any{
+		{"model": id, "prompt": "snow", "seconds": 5, "resolution": "8K"},
+		{"model": id, "prompt": "snow", "seconds": 5, "size": "7680x4320"},
+		{"model": id, "prompt": "snow", "seconds": 5},
+	} {
+		c, a, info := prepareDoubaoVideo(t, "/v1/videos", payload)
+		require.False(t, c.IsAborted())
+		require.Nil(t, a.ValidateRequestAndSetAction(c, info), "%v", payload)
+		reader, err := a.BuildRequestBody(c, info)
+		require.NoError(t, err)
+		var body map[string]any
+		require.NoError(t, common.DecodeJson(reader, &body))
+		assert.Equal(t, "8k", body["resolution"])
+		facts, err := a.ExtractUsageFactsValidated(c, info)
+		require.NoError(t, err)
+		assert.Equal(t, "8k", facts["resolution"])
+		assert.Equal(t, 3888000.0, facts["tokens"])
+	}
+	c, a, info := prepareDoubaoVideo(t, "/v1/videos", map[string]any{"model": id, "prompt": "snow", "resolution": "720p", "seconds": 5})
+	if !c.IsAborted() {
+		require.NotNil(t, a.ValidateRequestAndSetAction(c, info))
+	}
+	at := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+	q, ok := cfg.Resolve(id, "", false, 2, "default", at)
+	require.True(t, ok)
+	assert.Equal(t, 20.0, q.Price)
+	assert.Equal(t, "8k", q.Tier)
+	expr := q.Expression()
+	snapshot := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: 1, QuotaPerUnit: 500000, ExprVersion: 1, TaskUsageBilling: true}
+	next := seedancetest.Load(t)
+	m.Removed = true
+	m.Enabled = false
+	next.Models = append(next.Models, m)
+	removedSource, err := plugins.DoubaoSource(&next)
+	require.NoError(t, err)
+	updated, err := registry.RegisterFactory(removedSource, jsplugin.Options{Key: "doubao", Seedance: &seedance.Version{Revision: 2, Config: next}})
+	require.NoError(t, err)
+	assert.NotContains(t, updated.Meta.Models, id)
+	_, ok = next.Resolve(id, "8k", false, 2, "default", at)
+	assert.False(t, ok)
+	result, err := jsadaptor.New(updated).ParseTaskResult(nil, nil, []byte(`{"status":"succeeded","resolution":"8K","usage":{"completion_tokens":150000}}`))
+	require.NoError(t, err)
+	assert.Equal(t, "8k", result.UsageFacts["resolution"])
+	settled, err := billingexpr.ComputeTieredQuotaWithRequest(snapshot, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: result.UsageFacts})
+	require.NoError(t, err)
+	assert.Equal(t, 1500000, settled.ActualQuotaAfterGroup)
 }

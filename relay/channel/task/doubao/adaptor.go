@@ -20,6 +20,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/seedance"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/errors"
@@ -120,8 +121,35 @@ func (a *TaskAdaptor) Init(info *relaycommon.RelayInfo) {
 
 // ValidateRequestAndSetAction parses body, validates fields and sets default action.
 func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycommon.RelayInfo) (taskErr *taskdto.TaskError) {
-	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || isSeedance2Model(info.OriginModelName) {
-		return relaycommon.ValidateSeedanceTaskRequest(c, info)
+	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || seedance.IsManagedID(info.OriginModelName) {
+		if err := relaycommon.ValidateSeedanceTaskRequest(c, info); err != nil {
+			return err
+		}
+		req, err := relaycommon.GetSeedanceTaskRequest(c)
+		if err != nil {
+			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
+		}
+		if (req.Duration != nil && (*req.Duration < -1 || *req.Duration > relaycommon.MaxTaskDurationSeconds)) || (req.Frames != nil && (*req.Frames < 0 || *req.Frames > 24*relaycommon.MaxTaskDurationSeconds)) {
+			return service.TaskErrorWrapperLocal(fmt.Errorf("invalid duration or frames"), "invalid_request", http.StatusBadRequest)
+		}
+		m := seedance.Active().Config.Find(info.OriginModelName)
+		if m == nil && seedance.IsManagedID(info.OriginModelName) {
+			return service.TaskErrorWrapperLocal(fmt.Errorf("Seedance model is not configured"), "invalid_request", http.StatusBadRequest)
+		}
+		if m != nil {
+			resolution := strings.ToLower(strings.TrimSpace(req.Resolution))
+			if resolution == "" {
+				resolution = m.DefaultTier()
+			}
+			if _, ok := m.Prices[resolution]; !ok || !m.Enabled {
+				return service.TaskErrorWrapperLocal(fmt.Errorf("model or resolution disabled"), "invalid_request", http.StatusBadRequest)
+			}
+			if req.Resolution != "" || m.DefaultResolution != "" {
+				req.Resolution = resolution
+				c.Set("seedance_request", req)
+			}
+		}
+		return nil
 	}
 	// Accept only POST /v1/video/generations as "generate" action.
 	return relaycommon.ValidateBasicTaskRequest(c, info, constant.TaskActionImageToVideo)
@@ -140,15 +168,10 @@ func (a *TaskAdaptor) BuildRequestHeader(_ *gin.Context, req *http.Request, _ *r
 	return nil
 }
 
-// isSeedance2Model 判断是否为 doubao-seedance-2 系列模型。
-func isSeedance2Model(modelName string) bool {
-	return strings.HasPrefix(modelName, "doubao-seedance-2")
-}
-
 // EstimateBilling 检测视频输入和分辨率，返回预扣倍率。
 // Seedance 2 系列模型走 token 预估计费，其余 doubao 视频走四档分辨率倍率。
 func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || isSeedance2Model(info.OriginModelName) {
+	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || seedance.IsManagedID(info.OriginModelName) {
 		return estimateSeedanceBilling(c, info)
 	}
 	// 标准格式路径：仅检测 metadata 中的 video_url（不含分辨率信息）
@@ -169,7 +192,7 @@ func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInf
 //
 //	quota = tokens / 1,000,000 × tierPrice × QuotaPerUnit × groupRatio
 //
-// tierPrice 来自 seedanceTierPriceMap（如 480p/720p 无视频 = 46 元/百万tokens）。
+// tierPrice 来自 Seedance 后台定价。
 // 覆盖 info.PriceData.ModelPrice 为 tierPrice，供 BillingContext 记录并在结算时使用。
 //
 // 不再返回 OtherRatios，不经过 step 6 乘算，直接设置 info.PriceData.Quota。
@@ -180,9 +203,14 @@ func estimateSeedanceBilling(c *gin.Context, info *relaycommon.RelayInfo) map[st
 	}
 
 	// ---- 1) 计算预估 token ----
+	cfg := &seedance.Active().Config
 	resolution := req.Resolution
+	managed := cfg.Find(info.OriginModelName)
 	if resolution == "" {
 		resolution = "720p"
+		if managed != nil {
+			resolution = managed.DefaultTier()
+		}
 	}
 	aspectRatio := req.Ratio
 	if aspectRatio == "" {
@@ -198,39 +226,29 @@ func estimateSeedanceBilling(c *gin.Context, info *relaycommon.RelayInfo) map[st
 	}
 
 	width, height := resolveSeedanceDimensions(resolution, aspectRatio)
-	estTokens := (width * height * fps * duration) / 1024
-	if estTokens <= 0 {
+	if duration > relaycommon.MaxTaskDurationSeconds || fps > 24*relaycommon.MaxTaskDurationSeconds {
 		return nil
 	}
-
-	// ---- 2) 获取分档价格并叠加限时折扣（¥/百万tokens） ----
-	hasVideo := req.HasVideo()
-	tier := resolveResolutionTier(resolution)
-	key := tierKey(hasVideo, tier)
-
-	tierPrice := 0.0
-	discountAt := time.Now()
-	if p, ok := GetSeedanceTierPriceWithDiscount(info.OriginModelName, key, info.UserId, discountAt); ok {
-		tierPrice = p
-	} else if p, ok := GetSeedanceTierPriceWithDiscount(info.OriginModelName, tierKey(hasVideo, tierLow), info.UserId, discountAt); ok {
-		tierPrice = p
-	} else if p, ok := GetSeedanceTierPriceWithDiscount(info.OriginModelName, "low", info.UserId, discountAt); ok {
-		tierPrice = p
-	}
-	if tierPrice <= 0 {
-		// fallback: 使用 basePrice
-		tierPrice = info.PriceData.ModelPrice
-		if tierPrice <= 0 {
-			tierPrice = info.PriceData.ModelRatio * 2
+	estTokens := int64(width) * int64(height) * int64(fps) * int64(duration) / 1024
+	tierPrice := info.PriceData.ModelPrice
+	factor := 1.0
+	if managed != nil {
+		quote, ok := cfg.Resolve(info.OriginModelName, resolution, req.HasVideo(), info.UserId, info.UserGroup, time.Now())
+		if !ok {
+			return nil
 		}
+		tierPrice = quote.Price
+		factor = managed.EstimateFactor
+	} else if tierPrice <= 0 {
+		tierPrice = info.PriceData.ModelRatio * 2
 	}
 	if tierPrice <= 0 {
 		return nil
 	}
-
-	// ---- 3) 官方计费公式 ----
-	quota := int(float64(estTokens) / 1_000_000.0 * tierPrice * common.QuotaPerUnit *
-		info.PriceData.GroupRatioInfo.GroupRatio)
+	quota, clamp := common.QuotaFromFloatChecked(float64(estTokens) * factor / 1_000_000 * tierPrice * common.QuotaPerUnit * info.PriceData.GroupRatioInfo.GroupRatio)
+	if clamp != nil && info.QuotaClamp == nil {
+		info.QuotaClamp = clamp
+	}
 	if quota <= 0 {
 		return nil
 	}
@@ -282,7 +300,7 @@ var seedanceDimensions = map[string]map[string][2]int{
 }
 
 // resolveSeedanceDimensions 根据 resolution 和 aspectRatio 查表获取确切宽高。
-// 不存在的组合返回 720p 16:9 默认值。
+// 新档位使用与任务插件一致的 16:9 预估尺寸。
 func resolveSeedanceDimensions(resolution, aspectRatio string) (width, height int) {
 	res := strings.ToLower(strings.TrimSpace(resolution))
 	ratio := aspectRatio
@@ -294,76 +312,9 @@ func resolveSeedanceDimensions(resolution, aspectRatio string) (width, height in
 			return dim[0], dim[1]
 		}
 	}
-	// fallback 默认 720p 16:9
-	return 1280, 720
+	w, h, _ := seedance.ResolutionDimensions(res)
+	return w, h
 }
-
-// resolutionTier 分辨率档位。
-type resolutionTier int
-
-const (
-	tierLow   resolutionTier = iota // 480p / 720p（默认）
-	tierHigh                        // 1080p
-	tierUltra                       // 4k
-)
-
-// resolveResolutionTier 根据 resolution 字段判断档位。
-func resolveResolutionTier(resolution string) resolutionTier {
-	r := strings.ToLower(strings.TrimSpace(resolution))
-	if r == "4k" {
-		return tierUltra
-	}
-	if r == "1080p" {
-		return tierHigh
-	}
-	return tierLow
-}
-
-// tierKey 组合 hasVideo 和 resolutionTier 生成比率映射 key。
-func tierKey(hasVideo bool, tier resolutionTier) string {
-	if hasVideo {
-		if tier == tierUltra {
-			return "ultra_video"
-		}
-		if tier == tierHigh {
-			return "high_video"
-		}
-		return "low_video"
-	}
-	if tier == tierUltra {
-		return "ultra"
-	}
-	if tier == tierHigh {
-		return "high"
-	}
-	return "low"
-}
-
-// [已弃用] EstimateBilling 旧版实现（仅检测 video_url 存在性，保留用于参考）。
-// func (a *TaskAdaptor) EstimateBilling(c *gin.Context, info *relaycommon.RelayInfo) map[string]float64 {
-// 	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit {
-// 		req, err := relaycommon.GetSeedanceTaskRequest(c)
-// 		if err != nil {
-// 			return nil
-// 		}
-// 		if req.HasVideo() {
-// 			if ratio, ok := GetVideoInputRatio(info.OriginModelName); ok {
-// 				return map[string]float64{"video_input": ratio}
-// 			}
-// 		}
-// 		return nil
-// 	}
-// 	req, err := relaycommon.GetTaskRequest(c)
-// 	if err != nil {
-// 		return nil
-// 	}
-// 	if hasVideoInMetadata(req.Metadata) {
-// 		if ratio, ok := GetVideoInputRatio(info.OriginModelName); ok {
-// 			return map[string]float64{"video_input": ratio}
-// 		}
-// 	}
-// 	return nil
-// }
 
 // hasVideoInMetadata 直接检查 metadata 的 content 数组是否包含 video_url 条目，
 // 避免构建完整的上游 requestPayload。
@@ -396,7 +347,7 @@ func hasVideoInMetadata(metadata map[string]interface{}) bool {
 
 // BuildRequestBody converts request into Doubao specific format.
 func (a *TaskAdaptor) BuildRequestBody(c *gin.Context, info *relaycommon.RelayInfo) (io.Reader, error) {
-	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || isSeedance2Model(info.OriginModelName) {
+	if info.RelayMode == relayconstant.RelayModeSeedanceSubmit || seedance.IsManagedID(info.OriginModelName) {
 		return a.buildSeedanceRequestBody(c, info)
 	}
 	return a.buildStandardRequestBody(c, info)
@@ -529,7 +480,13 @@ func (a *TaskAdaptor) CancelTask(baseURL, key, taskID, proxy string) (*http.Resp
 }
 
 func (a *TaskAdaptor) GetModelList() []string {
-	return ModelList
+	models := append([]string(nil), standardModels...)
+	for _, m := range seedance.Active().Config.Models {
+		if !m.Removed {
+			models = append(models, m.ID)
+		}
+	}
+	return models
 }
 
 func (a *TaskAdaptor) GetChannelName() string {
@@ -613,13 +570,13 @@ func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, respBody 
 // AdjustBillingOnComplete 根据上游实际 total_tokens 多退少补。
 // 公式与预扣一致：total_tokens / 1,000,000 × bc.ModelPrice × QuotaPerUnit × bc.GroupRatio
 //
-// bc.ModelPrice 由 estimateSeedanceBilling 设为分档价格（如 28、46、51、31）。
+// bc.ModelPrice 由 estimateSeedanceBilling 设为分档价格。
 func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, taskResult *relaycommon.TaskInfo) int {
 	if taskResult.TotalTokens <= 0 {
 		return 0
 	}
 	bc := task.PrivateData.BillingContext
-	if bc == nil || !isSeedance2Model(bc.OriginModelName) {
+	if bc == nil || !seedance.IsManagedID(bc.OriginModelName) {
 		return 0
 	}
 	tierPrice := bc.ModelPrice
@@ -630,7 +587,7 @@ func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, taskResult *rela
 	if groupRatio <= 0 {
 		groupRatio = 1.0
 	}
-	quota := int(float64(taskResult.TotalTokens) / 1_000_000.0 * tierPrice * common.QuotaPerUnit * groupRatio)
+	quota := common.QuotaFromFloat(float64(taskResult.TotalTokens) / 1_000_000.0 * tierPrice * common.QuotaPerUnit * groupRatio)
 	if quota <= 0 {
 		return 0
 	}

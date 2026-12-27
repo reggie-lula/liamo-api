@@ -17,13 +17,13 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relay/channel"
-	taskdoubao "github.com/QuantumNous/new-api/relay/channel/task/doubao"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/seedance"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
@@ -251,7 +251,19 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.OriginModelName = modelName
 	var priceData types.PriceData
 	var err error
-	_, useSeedancePricing := taskdoubao.GetSeedanceTierPrice(modelName)
+	catalog := seedance.Active()
+	if provider, ok := adaptor.(interface{ SeedanceVersion() *seedance.Version }); ok && provider.SeedanceVersion() != nil {
+		catalog = provider.SeedanceVersion()
+	}
+	managed := catalog.Config.Find(modelName)
+	upstream := catalog.Config.Find(info.UpstreamModelName)
+	if (managed == nil && seedance.IsManagedID(modelName)) || (upstream == nil && seedance.IsManagedID(info.UpstreamModelName)) {
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("Seedance model is not configured"), "model_unconfigured", http.StatusBadRequest)
+	}
+	if (managed != nil && !managed.Enabled) || (upstream != nil && !upstream.Enabled) {
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("Seedance model is disabled"), "model_disabled", http.StatusBadRequest)
+	}
+	useSeedancePricing := managed != nil
 	useTiered := useSeedancePricing || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
 	var exprStr string
 	var exists bool
@@ -281,15 +293,17 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			facts = provider.ExtractUsageFacts(c, info)
 		}
 		seedancePrice := 0.0
+		var priceDetails map[string]any
 		if useSeedancePricing {
 			resolution, _ := facts["resolution"].(string)
 			hasVideo := facts["video_input"] == "video"
-			tierName, price, ok := taskdoubao.GetSeedanceTierPriceForUsage(modelName, resolution, hasVideo, info.UserId, time.Now())
-			if !ok || price <= 0 {
+			quote, ok := catalog.Config.Resolve(modelName, resolution, hasVideo, info.UserId, info.UserGroup, time.Now())
+			if !ok || quote.Price <= 0 {
 				return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s has no Seedance tier price", modelName), "model_price_error", http.StatusBadRequest)
 			}
-			seedancePrice = price
-			exprStr = fmt.Sprintf(`tier(%q, u("tokens") * %s / 1000000)`, tierName, strconv.FormatFloat(price, 'f', -1, 64))
+			seedancePrice = quote.Price
+			priceDetails = map[string]any{"revision": catalog.Revision, "quote": quote}
+			exprStr = quote.Expression()
 			exists = true
 		}
 		if !exists {
@@ -306,7 +320,15 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		quota, clamp := common.QuotaRoundChecked(cost * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		noteTaskQuotaClamp(info, clamp)
 		priceData = types.PriceData{Quota: quota, QuotaToPreConsume: quota, ModelPrice: seedancePrice, GroupRatioInfo: groupRatioInfo}
-		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: billing_setting.BillingModeTieredExpr, ModelName: modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr), GroupRatio: groupRatioInfo.GroupRatio, EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota, EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit, ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true, UsageFacts: facts}
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+			BillingMode: billing_setting.BillingModeTieredExpr,
+			ModelName:   modelName, ExprString: exprStr, ExprHash: billingexpr.ExprHashString(exprStr),
+			GroupRatio:                groupRatioInfo.GroupRatio,
+			EstimatedQuotaBeforeGroup: cost * common.QuotaPerUnit, EstimatedQuotaAfterGroup: quota,
+			EstimatedTier: trace.MatchedTier, QuotaPerUnit: common.QuotaPerUnit,
+			ExprVersion: billingexpr.ExprVersion(exprStr), TaskUsageBilling: true,
+			UsageFacts: facts, Seedance: priceDetails,
+		}
 	} else {
 		priceData, err = helper.ModelPriceHelperPerCall(c, info)
 		if err != nil {

@@ -6,13 +6,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/internal/seedancetest"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/setting/seedance"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func useSeedanceExport(t *testing.T) {
+	t.Helper()
+	original := seedance.Active()
+	t.Cleanup(func() { seedance.Publish(original) })
+	seedance.Publish(&seedance.Version{Config: seedancetest.Load(t)})
+}
+
 func TestSeedanceTierPriceMapLatestPricing(t *testing.T) {
+	useSeedanceExport(t)
 	pro, ok := GetSeedanceTierPrice("doubao-seedance-2-0-260128")
 	require.True(t, ok)
 	require.Equal(t, 46.0, pro["low"])
@@ -51,6 +61,7 @@ func TestSeedanceTierPriceMapLatestPricing(t *testing.T) {
 }
 
 func TestSeedance26UsagePrices(t *testing.T) {
+	useSeedanceExport(t)
 	const standard = "doubao-seedance-2-6-261215"
 	const flash = "doubao-seedance-2-6-flash-261215"
 	// Flash uses list prices even during the provider's introductory offer.
@@ -91,6 +102,7 @@ func TestSeedance26UsagePrices(t *testing.T) {
 }
 
 func TestSeedanceVideoInputRatios(t *testing.T) {
+	useSeedanceExport(t)
 	ratio, ok := GetVideoInputRatio("doubao-seedance-2-0-260128", "4K", true)
 	require.True(t, ok)
 	require.InDelta(t, 16.0/46.0, ratio, 0.000001)
@@ -109,6 +121,7 @@ func TestSeedanceVideoInputRatios(t *testing.T) {
 }
 
 func TestSeedanceLimitedDiscountsUseBeijingTimeRange(t *testing.T) {
+	useSeedanceExport(t)
 	tests := []struct {
 		name      string
 		modelName string
@@ -184,6 +197,7 @@ func TestSeedanceLimitedDiscountsUseBeijingTimeRange(t *testing.T) {
 }
 
 func TestSeedanceUserDiscountPriorityAndEligibility(t *testing.T) {
+	useSeedanceExport(t)
 	active := time.Date(2026, time.September, 1, 0, 0, 0, 0, time.UTC)
 	lastInstant := time.Date(2027, time.June, 30, 23, 59, 59, 999999999, seedanceBeijingLocation)
 	expired := time.Date(2027, time.June, 30, 16, 0, 0, 0, time.UTC)
@@ -221,6 +235,7 @@ func TestSeedanceUserDiscountPriorityAndEligibility(t *testing.T) {
 }
 
 func TestSeedanceUserDiscountUsageTiers(t *testing.T) {
+	useSeedanceExport(t)
 	at := time.Date(2027, time.June, 30, 12, 0, 0, 0, seedanceBeijingLocation)
 	for _, userID := range []int{1, 2, 6} {
 		for _, modelName := range []string{"doubao-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615"} {
@@ -250,6 +265,7 @@ func TestSeedanceUserDiscountUsageTiers(t *testing.T) {
 
 // 异步任务必须用提交时的活动价结算，即使完成时活动已结束。
 func TestSeedanceUserDiscountFrozenTaskSettlement(t *testing.T) {
+	useSeedanceExport(t)
 	for _, tt := range []struct {
 		model        string
 		video        bool
@@ -290,23 +306,12 @@ func TestSeedanceUserDiscountFrozenTaskSettlement(t *testing.T) {
 }
 
 func TestSeedanceUserDiscountOverridesNewGeneralPromotion(t *testing.T) {
-	originalRules := seedanceLimitedDiscountRules
-	t.Cleanup(func() { seedanceLimitedDiscountRules = originalRules })
-	// 模拟未来新增的通用两折活动，覆盖指定用户活动到期前后。
-	seedanceLimitedDiscountRules = []seedanceLimitedDiscountRule{
-		{
-			modelName:  "doubao-seedance-2-0-fast-260128",
-			startAt:    time.Date(2027, time.June, 1, 0, 0, 0, 0, seedanceBeijingLocation),
-			endAt:      time.Date(2027, time.August, 1, 0, 0, 0, 0, seedanceBeijingLocation),
-			multiplier: 0.2,
-		},
-		{
-			modelName:  "doubao-seedance-2-0-mini-260615",
-			startAt:    time.Date(2027, time.June, 1, 0, 0, 0, 0, seedanceBeijingLocation),
-			endAt:      time.Date(2027, time.August, 1, 0, 0, 0, 0, seedanceBeijingLocation),
-			multiplier: 0.2,
-		},
-	}
+	cfg := seedancetest.Load(t)
+	cfg.Campaigns = append(cfg.Campaigns, seedance.Campaign{
+		Name: "Public", Enabled: true, Audience: "all", Input: "any", Models: []string{"doubao-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615"},
+		Start: "2027-06-01T00:00", End: "2027-08-01T00:00", Multiplier: 0.2,
+	})
+	require.NoError(t, cfg.Validate())
 	tests := []struct {
 		name  string
 		model string
@@ -323,9 +328,9 @@ func TestSeedanceUserDiscountOverridesNewGeneralPromotion(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, price, ok := GetSeedanceTierPriceForUsage(tt.model, "720p", false, tt.user, tt.at)
+			quote, ok := cfg.Resolve(tt.model, "720p", false, tt.user, "", tt.at)
 			require.True(t, ok)
-			assert.InDelta(t, tt.want, price, 0.000001)
+			assert.InDelta(t, tt.want, quote.Price, 0.000001)
 		})
 	}
 }

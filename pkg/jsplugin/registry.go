@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/seedance"
 )
 
 const APIVersion1 = 1
@@ -130,8 +131,10 @@ type UsageFieldSchema struct {
 }
 
 type LoadedPlugin struct {
-	Meta   Meta
-	Engine *Engine
+	// Pin pricing alongside request decoding across catalog updates.
+	Seedance *seedance.Version `json:"-"`
+	Meta     Meta
+	Engine   *Engine
 }
 
 // RegistrySnapshot is a read-only copy of the metadata currently stored in
@@ -199,14 +202,20 @@ func NewRegistry() *Registry {
 var DefaultRegistry = NewRegistry()
 
 func (r *Registry) Register(source string, options Options) (*LoadedPlugin, error) {
-	return r.register(source, options, false)
+	return r.register(source, options, false, nil)
 }
 
 func (r *Registry) RegisterFactory(source string, options Options) (*LoadedPlugin, error) {
-	return r.register(source, options, true)
+	return r.register(source, options, true, nil)
 }
 
-func (r *Registry) register(source string, options Options, factory bool) (*LoadedPlugin, error) {
+// CommitFactory persists configuration only after compilation and route preparation
+// succeed. The callback runs under the registry lock and must not reenter it.
+func (r *Registry) CommitFactory(source string, options Options, commit func() error) (*LoadedPlugin, error) {
+	return r.register(source, options, true, commit)
+}
+
+func (r *Registry) register(source string, options Options, factory bool, commit func() error) (*LoadedPlugin, error) {
 	plugin, err := CompilePlugin(source, options)
 	if err != nil {
 		return nil, err
@@ -230,6 +239,14 @@ func (r *Registry) register(source string, options Options, factory bool) (*Load
 	if rejection := routingErrors[plugin.Meta.Key]; rejection != "" {
 		r.recordRebuildFailure(errors.New(rejection))
 		return nil, fmt.Errorf("%s", rejection)
+	}
+	if commit != nil {
+		if current, ok := generation.Get(plugin.Meta.Key); !ok || current != plugin {
+			return nil, fmt.Errorf("enable the built-in %s plugin before publishing", plugin.Meta.Key)
+		}
+		if err := commit(); err != nil {
+			return nil, err
+		}
 	}
 	r.factory = factoryPlugins
 	r.override = overridePlugins
@@ -435,7 +452,7 @@ func CompilePlugin(source string, options Options) (*LoadedPlugin, error) {
 			return nil, fmt.Errorf("plugin %s export %q is no longer supported", meta.Key, removed)
 		}
 	}
-	return &LoadedPlugin{Meta: meta, Engine: engine}, nil
+	return &LoadedPlugin{Meta: meta, Engine: engine, Seedance: options.Seedance}, nil
 }
 
 func (r *Registry) Get(platform string) (*LoadedPlugin, bool) {

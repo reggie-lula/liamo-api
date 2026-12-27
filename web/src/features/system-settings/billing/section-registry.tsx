@@ -25,6 +25,7 @@ import { PaymentSettingsSection } from '../integrations/payment-settings-section
 import { RatioSettingsCard } from '../models/ratio-settings-card'
 import type { BillingSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { SeedanceSettings } from './seedance'
 
 const getModelDefaults = (settings: BillingSettings) => ({
   ModelPrice: settings.ModelPrice,
@@ -114,6 +115,11 @@ const BILLING_SECTIONS = [
         visibleTabs={['models', 'unset-models', 'tool-prices', 'upstream-sync']}
       />
     ),
+  },
+  {
+    id: 'seedance',
+    titleKey: 'Seedance management',
+    build: () => <SeedanceSettings />,
   },
   {
     id: 'group-pricing',

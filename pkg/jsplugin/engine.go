@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/setting/seedance"
 	"github.com/grafana/sobek"
 	"github.com/grafana/sobek/parser"
 )
@@ -101,6 +102,7 @@ func hookErrorFromException(hook string, exc *sobek.Exception, wrapped error) (h
 var forbiddenSyntax = regexp.MustCompile(`(?m)(^|[^A-Za-z0-9_$])(async|await|import)([^A-Za-z0-9_$]|$)`)
 
 type Options struct {
+	Seedance    *seedance.Version `json:"-"`
 	Key         string
 	Version     string
 	Timeout     time.Duration
